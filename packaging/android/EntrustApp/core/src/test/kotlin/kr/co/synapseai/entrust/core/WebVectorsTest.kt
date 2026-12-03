@@ -1,12 +1,15 @@
 package kr.co.synapseai.entrust.core
 
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertTrue
 
 /**
@@ -39,7 +42,13 @@ class WebVectorsTest {
         assertEquals(GateResult.Fail(GateCode.CHALLENGE_REQUIRED), Gate.verifyEntry(eq2, locks, emptyMap(), gate = "1", now = now, allowLegacy = false))
         assertTrue(Gate.verifyEntry(eq3, locks, emptyMap(), gate = "1", now = now, consumeChallenge = issuer::consume) is GateResult.Ok)
         assertEquals(GateResult.Fail(GateCode.BAD_CHALLENGE), Gate.verifyEntry(eq3, locks, emptyMap(), gate = "1", now = now, consumeChallenge = issuer::consume))
+        val recordTerms = buildJsonObject { put("ck", t.ck); put("qty", 2) }
+        val entry = ManifestEntry("fixture-ticket-001", recordTerms, 1, null, false, "paper", 0, null)
+        val manifest = GateManifest("fixture-tenant", "fixture-show", "1", now, now + 60, now + 60, listOf(entry))
+        val record = GateRecord.signed(manifest, entry, now, 1, null) { EcP256.derToRaw(gateSigner.signDer(it)) }
         val o = buildJsonObject {
+            put("record", opsJson.encodeToJsonElement(GateRecord.serializer(), record))
+            put("recordKey", B64U.encode(gateSigner.pair.public.encoded))
             put("eg1", eg1); put("gatePk", gatePk); put("eq3", eq3)
             put("now", now); put("ck", t.ck); put("es1", Entrust.shopQr("티켓24", shop.publicRaw65)); put("et1", et1); put("el2", el2); put("eq2", eq2)
             put("ec1", Entrust.cancelNotice(t.ck, shop)); put("shopPk", B64U.encode(shop.publicRaw65))
@@ -71,4 +80,27 @@ class WebVectorsTest {
         assertTrue(result is GateResult.Ok, "$result")
         println("WEB_EQ3_OK")
     }
+
+    @Test fun openWebManifest() {
+        val path = System.getenv("ENTRUST_WEB_EQ3") ?: return
+        val vectors = opsJson.parseToJsonElement(File(path).readText()).jsonObject
+        val envelope = opsJson.decodeFromJsonElement<ManifestEnvelope>(vectors.getValue("manifestEnvelope"))
+        val config = GateConfig("", "fixture-tenant", "fixture-show", "", vectors.getValue("manifestKey").jsonPrimitive.content)
+        val manifest = envelope.open(config, "1")
+        assertTrue(manifest.valid(manifest.issuedAt))
+        assertEquals(false, manifest.valid(manifest.expiresAt + 1))
+        assertFails { envelope.open(config, "2") }
+        assertFails { envelope.copy(manifest = envelope.manifest + " ").open(config, "1") }
+        val entry = manifest.entries.single()
+        assertTrue(entry.cancelled)
+        val record = GateRecord.signed(manifest, entry, manifest.issuedAt, 1, null) { ByteArray(64) }
+        val pending = GateQueue(envelope, listOf(record))
+        assertEquals(2, pending.used(entry))
+        val acknowledged = pending.acknowledge(entry, "pass", 2)
+        assertTrue(acknowledged.records.isEmpty())
+        assertEquals(2, acknowledged.used(entry))
+        assertEquals(3, pending.acknowledge(entry, "conflict", null).used(entry))
+        println("WEB_MANIFEST_OK")
+    }
+
 }

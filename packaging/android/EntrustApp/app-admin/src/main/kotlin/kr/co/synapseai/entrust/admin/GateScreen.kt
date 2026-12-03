@@ -16,6 +16,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.text.selection.SelectionContainer
+import kr.co.synapseai.entrust.core.GateConfig
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,23 +51,35 @@ fun GateScreen(store: AdminStore) {
     // 화면에 들어올 때마다 켜짐(아이폰 onAppear/onDisappear)
     var scanning by remember { mutableStateOf(true) }
 
+    val serverMode = store.serverConfig != null
+    LaunchedEffect(serverMode) {
+        while (serverMode) {
+            store.refreshServer()
+            delay(30_000)
+        }
+    }
     var bluetooth by remember { mutableStateOf(false) }
-    var challengeQr by remember(store.gate, store.pilot, store.ttl) { mutableStateOf<String?>(null) }
-    LaunchedEffect(store.gate, store.pilot, store.ttl) {
-        while (store.pilot) {
+    var challengeQr by remember(store.activeGate, store.pilot, store.ttl, serverMode) { mutableStateOf<String?>(null) }
+    LaunchedEffect(store.activeGate, store.pilot, store.ttl, serverMode) {
+        while (store.pilot || serverMode) {
             challengeQr = store.issueChallenge()
             delay(3000)
         }
     }
 
-    BroadcastGateQr(challengeQr, store.pilot && bluetooth)
+    BroadcastGateQr(challengeQr, (store.pilot || serverMode) && bluetooth)
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         ScreenTitle("검표")
-        Segmented(listOf("1", "2", "3"), store.gate, { "${it}번 입구" }) { store.updateGate(it) }
+        ServerSettings(store)
+        if (!serverMode) Segmented(listOf("1", "2", "3"), store.gate, { "${it}번 입구" }) { store.updateGate(it) }
+        else {
+            Text("${store.activeGate}번 입구")
+            Segmented(listOf("1", "2", "3"), store.scanCount.toString(), { "${it}명" }) { store.scanCount = it.toInt() }
+        }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(store.pilot, { store.configureEntry(it, store.ttl) })
@@ -73,7 +89,7 @@ fun GateScreen(store: AdminStore) {
             Checkbox(store.ttl == 5, { store.configureEntry(store.pilot, if (it) 5 else 10) })
             Text("유효 시간 5초")
         }
-        if (store.pilot) {
+        if (store.pilot || serverMode) {
             GateBluetoothPermissionButton(advertise = true, active = bluetooth) { bluetooth = it }
             challengeQr?.let { QRView(it) }
             Text(if (challengeQr == null) "입구 QR을 표시할 수 없어요." else "관객에게 입구 QR을 먼저 보여 주세요.")
@@ -104,13 +120,13 @@ fun GateScreen(store: AdminStore) {
             Text(if (scanning) "카메라 끄기" else "카메라 켜기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         }
 
-        Row(Modifier.fillMaxWidth()) {
+        if (!serverMode) Row(Modifier.fillMaxWidth()) {
             Stat("예매처", store.shops.size, Modifier.weight(1f))
             Stat("등록된 표", store.locks.size, Modifier.weight(1f))
             Stat("입장", store.entered.size, Modifier.weight(1f))
             Stat("취소", store.cancelled.size, Modifier.weight(1f))
         }
-        Text(
+        if (!serverMode) Text(
             "읽는 것: 예매처 등록(티켓24 '연동') · 표 등록(ENTRUST) · 입장 QR · 취소 알림. 같은 폰의 앱에서 넘긴 것도 여기서 판정해요.",
             fontSize = 13.sp, color = Palette.muted,
         )
@@ -130,5 +146,36 @@ private fun Stat(k: String, n: Int, modifier: Modifier) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text("$n", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, style = tnum)
         Text(k, fontSize = 12.sp, color = Palette.muted)
+    }
+}
+
+@Composable
+private fun ServerSettings(store: AdminStore) {
+    var expanded by remember { mutableStateOf(false) }
+    val config = store.serverConfig
+    var endpoint by remember(config) { mutableStateOf(config?.endpoint.orEmpty()) }
+    var tenant by remember(config) { mutableStateOf(config?.tenant.orEmpty()) }
+    var show by remember(config) { mutableStateOf(config?.show.orEmpty()) }
+    var token by remember(config) { mutableStateOf(config?.token.orEmpty()) }
+    var gate by remember(config) { mutableStateOf(config?.gate ?: store.gate) }
+    var signer by remember(config) { mutableStateOf(config?.signer.orEmpty()) }
+    Text(if (config == null) "단독 검표" else "서버 검표")
+    if (store.serverStatus.isNotEmpty()) Text(store.serverStatus)
+    TextButton(onClick = { expanded = !expanded }) { Text("서버 설정") }
+    if (config != null) TextButton(onClick = store::refreshServer, enabled = !store.serverBusy) { Text("명단 받기 및 기록 보내기") }
+    if (expanded) {
+        OutlinedTextField(endpoint, { endpoint = it }, label = { Text("HTTPS 서버 함수 주소") }, singleLine = true)
+        OutlinedTextField(tenant, { tenant = it }, label = { Text("고객사 코드") }, singleLine = true)
+        OutlinedTextField(show, { show = it }, label = { Text("공연 코드") }, singleLine = true)
+        OutlinedTextField(gate, { gate = it }, label = { Text("입구 코드") }, singleLine = true)
+        OutlinedTextField(token, { token = it }, label = { Text("검표기 접속 열쇠") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
+        OutlinedTextField(signer, { signer = it }, label = { Text("명단 서명 공개 열쇠") }, singleLine = true)
+        val key = remember { store.serverSigningKey() }
+        Text("이 검표기의 공개 열쇠")
+        SelectionContainer { Text(key) }
+        TextButton(onClick = {
+            store.configureServer(GateConfig(endpoint.trim(), tenant.trim(), show.trim(), token.trim(), signer.trim(), gate.trim()))
+        }, enabled = !store.serverBusy) { Text("저장") }
+        TextButton(onClick = { store.configureServer(null) }, enabled = !store.serverBusy) { Text("단독 검표로 전환") }
     }
 }

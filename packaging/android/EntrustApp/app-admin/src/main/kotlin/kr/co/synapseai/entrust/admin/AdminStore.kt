@@ -8,7 +8,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.IOException
+import kr.co.synapseai.entrust.core.GateConfig
+import kr.co.synapseai.entrust.core.GateRecord
+import kr.co.synapseai.entrust.core.ManifestEnvelope
+import kr.co.synapseai.entrust.core.opsJson
 import kr.co.synapseai.entrust.core.B45
 import kr.co.synapseai.entrust.core.B64U
 import kr.co.synapseai.entrust.core.EcP256
@@ -46,6 +55,131 @@ internal data class Saved(
 internal val adminJson = Json { ignoreUnknownKeys = true }
 
 class AdminStore private constructor(context: Context) {
+    private val server = ServerGate(context)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    var serverConfig by mutableStateOf(server.config); private set
+    var serverStatus by mutableStateOf(if (server.storageAvailable) "" else "검표 서버 설정이나 기록을 열 수 없어요."); private set
+    var serverBusy by mutableStateOf(false); private set
+    var scanCount by mutableIntStateOf(1)
+    val activeGate: String get() = serverConfig?.gate ?: gate
+
+    fun serverSigningKey(): String = runCatching { server.signingKey() }.getOrDefault("")
+
+    fun configureServer(value: GateConfig?) {
+        if (serverBusy) return
+        try {
+            server.configure(value)
+            serverConfig = value
+            challenges = null
+            serverStatus = if (value == null) "단독 검표" else "서버 명단을 받는 중이에요."
+            refreshServer()
+        } catch (_: Exception) {
+            serverStatus = "설정, 기기 지원 여부 또는 전송 대기 기록을 확인해 주세요."
+        }
+    }
+
+    private suspend fun upload(check: String? = null): Pair<String?, Int> {
+        val config = requireNotNull(serverConfig)
+        val manifest = server.queue.envelope?.open(config, activeGate) ?: return null to 0
+        var checked: String? = null
+        var conflicts = 0
+        while (server.queue.records.isNotEmpty()) {
+            val row = server.queue.records.first()
+            val entry = manifest.entries.first { it.ticket == row.ticket }
+            val answer = server.request("gate.record", opsJson.encodeToJsonElement(GateRecord.serializer(), row).jsonObject)
+            val event = answer.getValue("event").jsonObject
+            val kind = event.getValue("kind").jsonPrimitive.content
+            server.save(server.queue.acknowledge(entry, kind, event["used"]?.jsonPrimitive?.intOrNull))
+            if (row.requestKey == check) checked = kind
+            if (kind == "conflict") conflicts++
+        }
+        return checked to conflicts
+    }
+
+    fun refreshServer() {
+        val config = serverConfig ?: return
+        if (serverBusy) return
+        serverBusy = true
+        scope.launch {
+            try {
+                val cached = server.queue.envelope?.open(config, activeGate)
+                if (cached != null && Entrust.now() >= cached.showEndsAt + 30 * 86400) {
+                    server.save(kr.co.synapseai.entrust.core.GateQueue())
+                }
+                val conflicts = upload().second
+                val response = server.request("gate.manifest", buildJsonObject {
+                    put("show", config.show)
+                    put("gate", activeGate)
+                })
+                val envelope = opsJson.decodeFromJsonElement<ManifestEnvelope>(response)
+                val manifest = envelope.open(config, activeGate)
+                val previous = server.queue.envelope?.open(config, activeGate)
+                check(manifest.valid(Entrust.now()) && (previous == null || manifest.issuedAt >= previous.issuedAt))
+                server.save(server.queue.copy(envelope = envelope))
+                serverStatus = "서버 명단 · 표 ${manifest.entries.size}장 · 충돌 ${conflicts}건"
+            } catch (_: Exception) {
+                serverStatus = "서버 또는 명단을 확인해 주세요. 전송 대기 ${server.queue.records.size}건"
+            } finally { serverBusy = false }
+        }
+    }
+
+    private fun scanServer(text: String, config: GateConfig) {
+        if (serverBusy) return
+        val now = Entrust.now()
+        val manifest = runCatching { server.queue.envelope?.open(config, activeGate) }.getOrNull()
+        if (!text.startsWith("EQ3.") || manifest == null || !manifest.valid(now)) {
+            show(1, "거절", "유효한 서버 명단과 입구 QR이 필요해요.")
+            return
+        }
+        val count = scanCount
+        val entries = manifest.entries.associateBy { it.ck }
+        val locks = entries.mapNotNull { (ck, entry) -> entry.lock()?.let { ck to it } }.toMap()
+        val entered = entries.filterValues { server.queue.used(it) + count > it.qty }.mapValues { EnteredRec(now) }
+        val cancelled = entries.filterValues { it.cancelled }.keys
+        val result = Gate.verifyEntry(text, locks, entered, cancelled, activeGate, now, ttl, allowLegacy = false,
+            consumeChallenge = { entrance, id, at -> challenges?.consume(entrance, id, at) == true })
+        val reason = (result as? GateResult.Fail)?.code
+        val ck = when (result) {
+            is GateResult.Ok -> result.value.lock.terms.ck
+            is GateResult.Fail -> ckOf(text)
+        }
+        val entry = ck?.let(entries::get)
+        val recordable = reason == null || reason.name in setOf("EXPIRED", "BAD_CHALLENGE", "CHALLENGE_REQUIRED",
+            "WRONG_GATE", "CANCELLED", "ALREADY_ENTERED", "BAD_SIG", "BAD_BIO", "NOT_YET", "CLOSED", "UNKNOWN_TICKET", "MALFORMED")
+        if (entry == null || !recordable) {
+            show(1, "거절", reason?.message ?: "명단에서 표를 찾을 수 없어요.")
+            return
+        }
+        val row = try {
+            GateRecord.signed(manifest, entry, now, count, reason?.name, server::sign).also {
+                server.save(server.queue.copy(records = server.queue.records + it))
+            }
+        } catch (_: Exception) {
+            show(1, "검표 중단", "기록을 저장할 수 없어요.")
+            return
+        }
+        if (reason != null) {
+            show(1, "거절", reason.message)
+            refreshServer()
+            return
+        }
+        scanCount = 1
+        serverBusy = true
+        scope.launch {
+            try {
+                val checked = upload(row.requestKey).first
+                if (checked == "pass") show(0, "통과", "${count}명 · 좌석 ${locks[entry.ck]?.terms?.seat}")
+                else show(1, "거절", "서버에서 입장 충돌을 확인했어요.")
+            } catch (_: IOException) {
+                serverStatus = "연결이 끊겼어요. 전송 대기 ${server.queue.records.size}건"
+                show(0, "통과", "${count}명 · 기기에 기록했어요.")
+            } catch (_: Exception) {
+                runCatching { server.save(server.queue.copy(records = server.queue.records.filterNot { it.requestKey == row.requestKey })) }
+                show(1, "검표 중단", "서버에서 기록을 확인할 수 없어요.")
+            } finally { serverBusy = false }
+        }
+    }
+
     private val prefs = Prefs(context, "entrustadmin")
 
     var events by mutableStateOf<List<ShowEvent>>(emptyList()); private set
@@ -69,10 +203,10 @@ class AdminStore private constructor(context: Context) {
     }
 
     fun issueChallenge(): String? {
-        if (!pilot) return null
+        if (!pilot && serverConfig == null) return null
         return runCatching {
             val signer = gateSigner ?: EcP256.SoftSigner(EcP256.generate()).also { gateSigner = it }
-            val issuer = challenges ?: GateChallenges(gate, signer, ttl).also { challenges = it }
+            val issuer = challenges ?: GateChallenges(activeGate, signer, ttl).also { challenges = it }
             "${issuer.issue()}~${B64U.encode(signer.publicRaw65)}~$ttl"
         }.getOrNull()
     }
@@ -109,6 +243,7 @@ class AdminStore private constructor(context: Context) {
     }
 
     fun updateGate(g: String) {
+        if (serverConfig != null) return
         gate = g
         challenges = null
         save()
@@ -137,6 +272,11 @@ class AdminStore private constructor(context: Context) {
     /** QR 글자 하나를 판정(카메라 · 앱 넘김 공통) */
     fun handle(raw: String) {
         val text = raw.trim()
+        if (!server.storageAvailable) {
+            show(1, "검표 중단", "검표 기록을 열 수 없어요.")
+            return
+        }
+        serverConfig?.let { scanServer(text, it); return }
         val now = Entrust.now()
         if (text.startsWith("ES1.")) {
             val s = Gate.parseShopQr(text)

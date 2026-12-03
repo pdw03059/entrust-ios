@@ -44,16 +44,164 @@ final class AdminStore: ObservableObject {
     @Published var gate = "1"
     @Published var pilot = false
     @Published var shortTTL = false
+    private let server = ServerGate()
+    @Published private(set) var serverConfig: GateServerConfig?
+    @Published private(set) var serverStatus = ""
+    @Published private(set) var serverBusy = false
+    @Published var scanCount = 1
+    var activeGate: String { serverConfig?.gate ?? gate }
+
+    func serverSigningKey() -> String {
+        guard let key = try? server.signingKey() else { return "" }
+        return B64U.encode(Entrust.spki(key.publicKey.x963Representation))
+    }
+
+    func configureServer(_ next: GateServerConfig?) {
+        guard !serverBusy else { return }
+        do {
+            try server.configure(next)
+            serverConfig = next
+            resetChallenges()
+            serverStatus = next == nil ? "" : "서버 명단을 받는 중이에요."
+            Task { await refreshServer() }
+        } catch {
+            serverStatus = "설정이나 전송 대기 기록을 확인해 주세요."
+        }
+    }
+
+    private func upload(check: String? = nil) async throws -> (String?, Int) {
+        guard let config = serverConfig, let envelope = server.queue.envelope else { return (nil, 0) }
+        let manifest = try envelope.open(config, gate: activeGate)
+        var checked: String?
+        var conflicts = 0
+        while let row = server.queue.rows.first {
+            guard let entry = manifest.entries.first(where: { $0.ticket == row.ticket }),
+                  let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as? [String: Any] else {
+                throw ServerGateError.invalid
+            }
+            let response = try await server.request("gate.record", fields: body)
+            guard let event = response.event else { throw ServerGateError.rejected }
+            var next = server.queue
+            try next.acknowledge(entry, event: event)
+            try server.save(next)
+            if event.kind == "conflict" { conflicts += 1 }
+            if row.requestKey == check { checked = event.kind }
+        }
+        return (checked, conflicts)
+    }
+
+    func refreshServer() async {
+        guard let config = serverConfig, !serverBusy else { return }
+        serverBusy = true
+        defer { serverBusy = false }
+        do {
+            if let cached = try server.queue.envelope?.open(config, gate: activeGate),
+               Entrust.now() >= cached.showEndsAt + 30 * 86400 {
+                try server.save(GateServerQueue())
+            }
+            let (_, conflicts) = try await upload()
+            let response = try await server.request("gate.manifest", fields: ["show": config.show, "gate": activeGate])
+            guard let payload = response.manifest, let signature = response.signature else { throw ServerGateError.invalid }
+            let envelope = ManifestEnvelope(manifest: payload, signature: signature)
+            let manifest = try envelope.open(config, gate: activeGate)
+            let previous = try server.queue.envelope?.open(config, gate: activeGate)
+            guard manifest.valid(Entrust.now()), previous.map({ $0.issuedAt <= manifest.issuedAt }) ?? true else {
+                throw ServerGateError.invalid
+            }
+            var next = server.queue
+            next.envelope = envelope
+            try server.save(next)
+            serverStatus = "서버 명단 · 표 \(manifest.entries.count)장 · 충돌 \(conflicts)건"
+        } catch {
+            serverStatus = "서버 또는 명단을 확인해 주세요. 전송 대기 \(server.queue.rows.count)건"
+        }
+    }
+
+    private func scanServer(_ text: String, config: GateServerConfig) {
+        guard !serverBusy else { return }
+        let now = Entrust.now()
+        guard text.hasPrefix("EQ3."), let manifest = try? server.queue.envelope?.open(config, gate: activeGate), manifest.valid(now) else {
+            show(1, "거절", "유효한 서버 명단과 입구 QR이 필요해요.")
+            return
+        }
+        let count = scanCount
+        var locks: [String: GateLock] = [:]
+        var entered: [String: EnteredRec] = [:]
+        var cancelled = Set<String>()
+        for entry in manifest.entries {
+            locks[entry.summary.ck] = entry.lock
+            if server.queue.used(entry) + count > entry.summary.qty { entered[entry.summary.ck] = EnteredRec(at: now) }
+            if entry.cancelled { cancelled.insert(entry.summary.ck) }
+        }
+
+        let result = Gate.verifyEntry(text, locks: locks, entered: entered, cancelled: cancelled, gate: activeGate,
+            now: now, ttl: entryTTL, allowLegacy: false, consumeChallenge: { entrance, id, at in
+                self.challenges?.consume(gate: entrance, id: id, now: at) == true
+            })
+        let reason: String?
+        let code: GateCode?
+        let ck: String?
+        switch result {
+        case .success(let pass): reason = nil; code = nil; ck = pass.lock.terms.ck
+        case .failure(let error):
+            let codes: [GateCode: String] = [
+                .expired: "EXPIRED", .badChallenge: "BAD_CHALLENGE", .challengeRequired: "CHALLENGE_REQUIRED",
+                .wrongGate: "WRONG_GATE", .cancelled: "CANCELLED", .alreadyEntered: "ALREADY_ENTERED",
+                .badSig: "BAD_SIG", .badBio: "BAD_BIO", .notYet: "NOT_YET", .closed: "CLOSED",
+                .unknownTicket: "UNKNOWN_TICKET", .malformed: "MALFORMED",
+            ]
+            reason = codes[error]; code = error; ck = ckOf(text)
+        }
+        guard code == nil || reason != nil, let entry = manifest.entries.first(where: { $0.summary.ck == ck }) else {
+            show(1, "거절", code?.message ?? "명단에서 표를 찾을 수 없어요.")
+            return
+        }
+        let row: GateServerRecord
+        do {
+            row = try GateServerRecord(manifest: manifest, entry: entry, now: now, amount: count,
+                                       reason: reason, key: server.signingKey())
+            var next = server.queue
+            next.rows.append(row)
+            try server.save(next)
+        } catch {
+            show(1, "검표 중단", "기록을 저장할 수 없어요.")
+            return
+        }
+        if let code {
+            show(1, "거절", code.message)
+            Task { await refreshServer() }
+            return
+        }
+        scanCount = 1
+        serverBusy = true
+        Task {
+            defer { serverBusy = false }
+            do {
+                let (checked, _) = try await upload(check: row.requestKey)
+                if checked == "pass" { show(0, "통과", "\(count)명 · 좌석 \(entry.terms?.seat ?? "")") }
+                else { show(1, "거절", "서버에서 입장 충돌을 확인했어요.") }
+            } catch is URLError {
+                serverStatus = "연결이 끊겼어요. 전송 대기 \(server.queue.rows.count)건"
+                show(0, "통과", "\(count)명 · 기기에 기록했어요.")
+            } catch {
+                var next = server.queue
+                next.rows.removeAll { $0.requestKey == row.requestKey }
+                try? server.save(next)
+                show(1, "검표 중단", "서버에서 기록을 확인할 수 없어요.")
+            }
+        }
+    }
+
     private var challenges: GateChallenges?
     var entryTTL: Int { shortTTL ? 5 : Entrust.entryTTL }
-    var entryPolicy: String { "\(gate)/\(pilot)/\(entryTTL)" }
+    var entryPolicy: String { "\(activeGate)/\(pilot)/\(entryTTL)/\(serverConfig != nil)" }
 
     func resetChallenges() { challenges = nil }
 
     func issueChallenge() -> String? {
-        guard pilot else { return nil }
+        guard pilot || serverConfig != nil else { return nil }
         do {
-            let issuer = try challenges ?? GateChallenges(gate: gate, ttl: entryTTL)
+            let issuer = try challenges ?? GateChallenges(gate: activeGate, ttl: entryTTL)
             challenges = issuer
             return try "\(issuer.issue())~\(issuer.publicKey)~\(entryTTL)"
         } catch { return nil }
@@ -70,6 +218,8 @@ final class AdminStore: ObservableObject {
     }
 
     init() {
+        serverConfig = server.config
+        if !server.storageAvailable { serverStatus = "검표 서버 설정이나 기록을 열 수 없어요." }
         if let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(Saved.self, from: d) {
             events = s.events; shops = s.shops; locks = s.locks; entered = s.entered; cancelled = s.cancelled; log = s.log; gate = s.gate
             pilot = s.pilot ?? false; shortTTL = s.shortTTL ?? false
@@ -111,6 +261,11 @@ final class AdminStore: ObservableObject {
     /// QR 글자 하나를 판정(카메라 · 앱 넘김 공통)
     func handle(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard server.storageAvailable else {
+            show(1, "검표 중단", "검표 기록을 열 수 없어요.")
+            return
+        }
+        if let serverConfig { scanServer(text, config: serverConfig); return }
         let now = Entrust.now()
         if text.hasPrefix("ES1.") {
             guard let s = Gate.parseShopQr(text) else { show(1, "등록 실패", "예매처 등록 QR을 읽을 수 없어요"); return }
@@ -371,17 +526,34 @@ struct GateView: View {
     @EnvironmentObject var store: AdminStore
     @State private var scanning = true
     @State private var challengeText: String?
+    @State private var editingServer = false
+    @State private var serverForm = GateServerConfig()
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Picker("입구", selection: $store.gate) {
-                    ForEach(["1", "2", "3"], id: \.self) { Text("\($0)번 입구").tag($0) }
+                Text(store.serverConfig == nil ? "단독 검표" : "서버 검표")
+                if !store.serverStatus.isEmpty { Text(store.serverStatus) }
+                Button("서버 설정") {
+                    serverForm = store.serverConfig ?? GateServerConfig(gate: store.gate)
+                    editingServer = true
                 }
-                .pickerStyle(.segmented)
-                Toggle("시범 공연 모드 (입구 QR 필수)", isOn: $store.pilot)
+                if store.serverConfig != nil {
+                    Text("\(store.activeGate)번 입구")
+                    Picker("입장 인원", selection: $store.scanCount) {
+                        ForEach(1...3, id: \.self) { Text("\($0)명").tag($0) }
+                    }.pickerStyle(.segmented)
+                    Button("명단 받기 및 기록 보내기") { Task { await store.refreshServer() } }
+                        .disabled(store.serverBusy)
+                } else {
+                    Picker("입구", selection: $store.gate) {
+                        ForEach(["1", "2", "3"], id: \.self) { Text("\($0)번 입구").tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    Toggle("시범 공연 모드 (입구 QR 필수)", isOn: $store.pilot)
+                }
                 Toggle("유효 시간 5초", isOn: $store.shortTTL)
-                if store.pilot {
+                if store.pilot || store.serverConfig != nil {
                     if let challengeText { QRView(image: qrImage(challengeText)) }
                     Text(challengeText == nil ? "입구 QR을 표시할 수 없어요." : "관객에게 입구 QR을 먼저 보여 주세요.")
                 }
@@ -407,14 +579,16 @@ struct GateView: View {
                 }
                 Button(scanning ? "카메라 끄기" : "카메라 켜기") { scanning.toggle() }.font(.subheadline.weight(.semibold))
 
-                HStack {
-                    stat("예매처", store.shops.count)
-                    stat("등록된 표", store.locks.count)
-                    stat("입장", store.entered.count)
-                    stat("취소", store.cancelled.count)
+                if store.serverConfig == nil {
+                    HStack {
+                        stat("예매처", store.shops.count)
+                        stat("등록된 표", store.locks.count)
+                        stat("입장", store.entered.count)
+                        stat("취소", store.cancelled.count)
+                    }
+                    Text("읽는 것: 예매처 등록(티켓24 '연동') · 표 등록(ENTRUST) · 입장 QR · 취소 알림. 같은 아이폰의 앱에서 넘긴 것도 여기서 판정해요.")
+                        .font(.footnote).foregroundColor(.muted)
                 }
-                Text("읽는 것: 예매처 등록(티켓24 '연동') · 표 등록(ENTRUST) · 입장 QR · 취소 알림. 같은 아이폰의 앱에서 넘긴 것도 여기서 판정해요.")
-                    .font(.footnote).foregroundColor(.muted)
                 ForEach(Array(store.log.suffix(10).reversed())) { l in
                     HStack(alignment: .top) {
                         Text(clockSec(l.at)).font(.caption).foregroundColor(.muted).monospacedDigit()
@@ -426,11 +600,38 @@ struct GateView: View {
             .padding(16)
         }
         .navigationTitle("검표")
+        .sheet(isPresented: $editingServer) {
+            NavigationStack {
+                Form {
+                    TextField("HTTPS 서버 함수 주소", text: $serverForm.endpoint).keyboardType(.URL)
+                    TextField("고객사 코드", text: $serverForm.tenant)
+                    TextField("공연 코드", text: $serverForm.show)
+                    TextField("입구 코드", text: $serverForm.gate)
+                    SecureField("검표기 접속 열쇠", text: $serverForm.token)
+                    TextField("명단 서명 공개 열쇠", text: $serverForm.signer)
+                    Text("이 검표기의 공개 열쇠")
+                    Text(store.serverSigningKey()).textSelection(.enabled)
+                    Button("저장") { store.configureServer(serverForm); editingServer = false }.disabled(store.serverBusy)
+                    Button("단독 검표로 전환") { store.configureServer(nil); editingServer = false }.disabled(store.serverBusy)
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .navigationTitle("서버 설정")
+                .toolbar { Button("닫기") { editingServer = false } }
+            }
+        }
+        .task(id: store.serverConfig != nil) {
+            while store.serverConfig != nil && !Task.isCancelled {
+                await store.refreshServer()
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                catch { break }
+            }
+        }
         .task(id: store.entryPolicy) {
             store.save()
             store.resetChallenges()
             challengeText = nil
-            while store.pilot && !Task.isCancelled {
+            while (store.pilot || store.serverConfig != nil) && !Task.isCancelled {
                 challengeText = store.issueChallenge()
                 do { try await Task.sleep(nanoseconds: 3_000_000_000) }
                 catch { break }

@@ -1,9 +1,18 @@
 // 안드로이드 core 가 만든 QR 을 웹 검표 코드(live-core.js)로 검사하고, 웹이 만든 ET1 을 내보낸다.
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 const L = await import(process.argv[2]);
 const v = JSON.parse(readFileSync(process.argv[3], 'utf8'));
 const out = {};
+if (v.record) {
+  const row = v.record;
+  const binding = JSON.stringify(['ENTRUST-gate-record-v1', 'fixture-tenant', row.show, row.ticket,
+    row.requestKey, row.gate, row.kind, row.count, row.keyVersion, row.scannedAt]);
+  const key = createPublicKey({ key: Buffer.from(v.recordKey, 'base64url'), type: 'spki', format: 'der' });
+  out.gateRecord = verify('sha256', Buffer.from(binding), { key, dsaEncoding: 'ieee-p1363' },
+    Buffer.from(row.sig, 'base64url'));
+  if (!out.gateRecord) process.exitCode = 1;
+}
 const shop = await L.parseShopQr(v.es1); out.es1 = !!shop;
 const tk = await L.openTicket(v.et1); out.et1 = tk.ok ? 'ok' : tk.code;
 const lr = await L.readLockQr(v.el2, { shopOf: (id) => (id === shop.id ? shop : null) }); out.el2 = lr.ok ? 'ok' : lr.code;
@@ -53,6 +62,13 @@ if (process.argv[4]) {
   const eq3 = await L.makeEntryQr(terms, { priv: session.privateKey, sx }, { bts: now, cd: L.b64u(cd), ad: L.b64u(ad), bs: L.b64u(bs) }, { now, challenge });
   const opened = await L.openTicket(out.webEt1);
   const el2 = L.lockQr({ tt: opened.t, ts: opened.s, pk: spki, rp, org });
-  writeFileSync(process.argv[4], JSON.stringify({ now, gatePk, eg1, eq3, el2, es1: L.shopQr({ name: '시험 예매처', pk }) }));
+  const manifestKey = generateKeyPairSync('ed25519');
+  const manifest = JSON.stringify({ tenant: 'fixture-tenant', show: 'fixture-show', gate: '1', issuedAt: now,
+    expiresAt: now + 60, showEndsAt: now + 60, entries: [{ ticket: 'fixture-ticket-001', terms: { ck: terms.ck, qty: 3 },
+      keyVersion: 1, pk: null, cancelled: true, channel: 'paper', used: 1, deviceProof: null }] });
+  const manifestEnvelope = { manifest,
+    signature: sign(null, Buffer.from('ENTRUST-manifest|v1|' + manifest), manifestKey.privateKey).toString('base64url') };
+  const manifestSpki = manifestKey.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url');
+  writeFileSync(process.argv[4], JSON.stringify({ manifestEnvelope, manifestKey: manifestSpki, now, gatePk, eg1, eq3, el2, es1: L.shopQr({ name: '시험 예매처', pk }) }));
 }
 console.log(JSON.stringify(out));

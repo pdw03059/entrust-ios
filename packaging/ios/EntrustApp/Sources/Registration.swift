@@ -37,12 +37,32 @@ struct Registration: Decodable {
         let sig = try P256.Signing.ECDSASignature(derRepresentation: der).rawRepresentation
         guard let proof = try await AppAttest.attest(enabled: true, clientData: binding),
               let endpoint = URL(string: "https://\(Entrust.rp)/_fn/operations") else { throw Failure.rejected }
-        let body: [String: Any] = [
-            "action": "ticket.register", "platform": "ios", "tenant": tenant, "show": show,
-            "ticket": ticket, "nonce": nonce, "keyVersion": keyVersion, "until": until, "permit": permit, "pk": pk, "sig": B64U.encode(sig),
-            "keyId": proof.keyId, "attestation": proof.attestation,
-            "requestKey": B64U.encode(Data(SHA256.hash(data: binding))),
+        let common: [String: Any] = [
+            "platform": "ios", "tenant": tenant, "show": show, "ticket": ticket, "nonce": nonce,
+            "keyVersion": keyVersion, "until": until, "permit": permit, "pk": pk,
         ]
+        var attestation = common
+        attestation["action"] = "ticket.register"
+        attestation["sig"] = B64U.encode(sig)
+        attestation["keyId"] = proof.keyId
+        attestation["attestation"] = proof.attestation
+        attestation["requestKey"] = B64U.encode(Data(SHA256.hash(data: binding)))
+        let started = try await send(attestation, to: endpoint)
+        guard started["assertionRequired"] as? Bool == true else { throw Failure.rejected }
+
+        let assertionData = Data("ENTRUST-app-attest-register|v1|".utf8) + binding
+        guard let assertion = try await AppAttest.assertRequest(enabled: true, keyId: proof.keyId, clientData: assertionData) else {
+            throw Failure.rejected
+        }
+        var followup = common
+        followup["action"] = "ticket.assert"
+        followup["assertion"] = assertion
+        followup["requestKey"] = B64U.encode(Data(SHA256.hash(data: assertionData)))
+        let answer = try await send(followup, to: endpoint)
+        guard answer["registered"] as? Bool == true else { throw Failure.rejected }
+    }
+
+    private func send(_ body: [String: Any], to endpoint: URL) async throws -> [String: Any] {
         var request = URLRequest(url: endpoint, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -54,7 +74,8 @@ struct Registration: Decodable {
         catch { (data, response) = try await session.data(for: request) }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let answer = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              answer["registered"] as? Bool == true else { throw Failure.rejected }
+              answer["ok"] as? Bool == true else { throw Failure.rejected }
+        return answer
     }
 }
 
