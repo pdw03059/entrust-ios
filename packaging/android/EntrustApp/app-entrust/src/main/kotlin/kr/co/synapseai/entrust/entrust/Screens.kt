@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -51,6 +52,9 @@ import kr.co.synapseai.entrust.ui.GhostButton
 import kr.co.synapseai.entrust.ui.Palette
 import kr.co.synapseai.entrust.ui.PrimaryButton
 import kr.co.synapseai.entrust.ui.QRView
+import kr.co.synapseai.entrust.ui.QRScanner
+import kr.co.synapseai.entrust.ui.GateBluetoothPermissionButton
+import kr.co.synapseai.entrust.ui.ListenForGateQr
 import kr.co.synapseai.entrust.ui.TicketCard
 import kr.co.synapseai.entrust.ui.clock
 import kr.co.synapseai.entrust.ui.fragmentActivity
@@ -146,8 +150,24 @@ fun LockView(model: AppModel, t: StoredTicket) {
         BigTitle("이 표를 지문으로 잠글게요")
         Sub("이 폰의 보안 칩(안드로이드 키스토어) 안에 이 표의 열쇠를 만들어요. 열쇠는 폰 밖으로 나가지 않고(백업 · 다른 기기 복사 안 됨), 지문으로만 쓸 수 있어요.")
         TicketCard(t.terms)
+        OnlineRegistration(model, t.terms.ck)
         PrimaryButton(if (model.busy) "잠그는 중…" else "지문으로 잠그기", enabled = !model.busy && activity != null) {
             activity?.let { model.lock(it) }
+        }
+    }
+}
+
+@Composable
+private fun OnlineRegistration(model: AppModel, ck: String) {
+    val activity = LocalContext.current.fragmentActivity()
+    var reading by remember(ck) { mutableStateOf(false) }
+    GhostButton(if (reading) "기기 등록 카메라 닫기" else "직원의 기기 등록 QR 읽기") { reading = !reading }
+    if (reading && !model.busy) {
+        QRScanner(Modifier.fillMaxWidth().height(180.dp)) { text ->
+            if (text.startsWith("ER1.")) {
+                reading = false
+                activity?.let { model.registerOnline(it, text) }
+            }
         }
     }
 }
@@ -173,6 +193,8 @@ fun RegisterView(model: AppModel, t: StoredTicket) {
 
 @Composable
 fun EntryView(model: AppModel, t: StoredTicket) {
+    var bluetooth by remember(t.terms.ck) { mutableStateOf(false) }
+    var readingGate by remember(t.terms.ck) { mutableStateOf(false) }
     val activity = LocalContext.current.fragmentActivity()
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val loc = rememberLocation(active = lifecycleState.isAtLeast(Lifecycle.State.STARTED))
@@ -201,7 +223,7 @@ fun EntryView(model: AppModel, t: StoredTicket) {
                     color = Palette.accentBlue,
                 )
                 Row(Modifier.fillMaxWidth()) {
-                    Text("QR ${model.qrLeft}초마다 바뀜", style = tabular(13), color = Palette.muted)
+                    Text("QR ${model.qrLeft}초 남음", style = tabular(13), color = Palette.muted)
                     Spacer(Modifier.weight(1f))
                     Text("지문 확인 ${model.bioLeft}초 남음", style = tabular(13), color = Palette.muted)
                 }
@@ -211,6 +233,17 @@ fun EntryView(model: AppModel, t: StoredTicket) {
                 StatusRow("공연장까지", placeText(place, terms, loc.providerOff), place.isOK)
                 if (place == PlaceCheck.Denied) {
                     GhostButton("위치 권한 켜기") { loc.requestPermission() }
+                }
+                OnlineRegistration(model, terms.ck)
+                GateBluetoothPermissionButton(advertise = false, active = bluetooth) { bluetooth = it }
+                ListenForGateQr(bluetooth && lifecycleState.isAtLeast(Lifecycle.State.STARTED)) {
+                    if (!model.busy && model.readGateChallenge(it)) bluetooth = false
+                }
+                GhostButton(if (readingGate) "입구 QR 카메라 닫기" else "입구 QR 읽기") { readingGate = !readingGate }
+                if (readingGate) {
+                    QRScanner(Modifier.fillMaxWidth().height(180.dp)) {
+                        if (model.readGateChallenge(it)) readingGate = false
+                    }
                 }
                 PrimaryButton(
                     if (model.busy) "확인 중…" else "지문으로 열기",
@@ -254,6 +287,7 @@ private fun placeText(p: PlaceCheck, terms: Terms, providerOff: Boolean): String
     is PlaceCheck.Ok -> "${meters(p.dist)} · 반경 안"
     is PlaceCheck.Far -> "${meters(p.dist)} · 반경 ${meters(terms.r.toInt())} 밖"
     is PlaceCheck.Inaccurate -> "위치가 흐려요(오차 ${meters(p.acc)})"
+    is PlaceCheck.Suspicious -> p.issue.message
     PlaceCheck.Simulated -> "꾸민 위치예요(거절)"
     PlaceCheck.Denied -> "위치 권한 꺼짐 · 설정 › ENTRUST"
     PlaceCheck.Waiting -> if (providerOff) "위치(GPS)가 꺼져 있어요 · 설정 › 위치" else "위치 확인 중…"

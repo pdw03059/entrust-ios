@@ -44,4 +44,5 @@ android {
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     implementation(project(":ui"))
+    implementation("com.google.android.play:integrity:1.6.0")
 }

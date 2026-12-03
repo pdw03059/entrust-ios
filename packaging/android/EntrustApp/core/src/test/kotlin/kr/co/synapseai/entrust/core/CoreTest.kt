@@ -135,4 +135,14 @@ class CoreTest {
         val d = PlaceCheck.distance(37.5665, 126.978, 37.5714, 127.0017)
         assertTrue(d in 2000.0..2300.0, "$d")
     }
+
+    @Test fun locationCrossCheckRejectsImplausibleSignals() {
+        val fix = Fix(37.0, 127.0, 10.0, 10_000, mock = false)
+        assertEquals(LocationIssue.JUMP, PlaceCheck.crossCheck(fix, fix.copy(lat = 37.02, timeMs = 9_000), null, null))
+        assertEquals(LocationIssue.SATELLITES, PlaceCheck.crossCheck(fix, null, null, 2))
+        assertEquals(LocationIssue.NETWORK_MISMATCH, PlaceCheck.crossCheck(fix, null, fix.copy(lat = 37.03), 8))
+        assertEquals(null, PlaceCheck.crossCheck(fix, null, fix.copy(lat = 37.03, timeMs = 0, accuracy = 3000.0), 8))
+        val suspicious = fix.copy(locationIssue = LocationIssue.JUMP)
+        assertEquals(PlaceCheck.Suspicious(LocationIssue.JUMP), PlaceCheck.check(37.0, 127.0, 100.0, suspicious, true, nowMs = 10_000))
+    }
 }

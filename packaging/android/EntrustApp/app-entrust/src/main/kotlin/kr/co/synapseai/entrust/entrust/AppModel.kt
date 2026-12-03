@@ -13,8 +13,11 @@ import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
 import kotlinx.serialization.json.Json
 import kr.co.synapseai.entrust.core.Entrust
+import kr.co.synapseai.entrust.core.EcP256
+import kr.co.synapseai.entrust.core.B64U
 import kr.co.synapseai.entrust.core.EntrustException
 import kr.co.synapseai.entrust.core.EntrySession
+import kr.co.synapseai.entrust.core.GateChallenge
 import kr.co.synapseai.entrust.core.StoredTicket
 import kr.co.synapseai.entrust.ui.DeviceKey
 import kr.co.synapseai.entrust.ui.DeviceKeyException
@@ -62,6 +65,7 @@ class AppModel(context: Context) {
 
     /* 1. 예매처 표 받기 */
     fun receive(text: String) {
+        if (busy) return
         notice = ""
         try {
             val t = Entrust.openTicket(text)
@@ -118,6 +122,48 @@ class AppModel(context: Context) {
         }.start()
     }
 
+    fun registerOnline(activity: FragmentActivity, text: String) {
+        val current = ticket ?: return
+        if (busy) return
+        val reg = Registration.parse(text, current.terms.ck)
+        if (reg == null) { notice = "직원에게 이 표의 기기 등록 QR을 다시 요청해 주세요."; return }
+        closeQr()
+        gateChallenge = null
+        busy = true
+        notice = "이 기기를 등록하고 있어요."
+        ticket = current.copy(locked = false, registered = false)
+        save()
+        fun failed() {
+            busy = false
+            notice = "기기 등록을 마치지 못했어요. 연결 상태를 확인한 뒤 직원에게 다시 요청해 주세요."
+        }
+        Thread {
+            val prepared = runCatching { reg.prepare(appContext) }.getOrNull()
+            main.post {
+                if (prepared == null) { failed(); return@post }
+                DeviceKey.sign(activity, prepared.binding, "기기 등록", "표를 이 기기에 등록하려면 지문을 확인해 주세요") { approval ->
+                    val sig = approval.getOrNull()
+                    if (sig == null) { failed(); return@sign }
+                    val hash = B64U.encode(EcP256.sha256(prepared.binding))
+                    PlayIntegrity(appContext, reg.playProject).request(hash) { token ->
+                        if (token.isFailure) { failed(); return@request }
+                        Thread {
+                            val accepted = runCatching { prepared.send(reg, sig, token.getOrNull()) }
+                                .recoverCatching { prepared.send(reg, sig, token.getOrNull()) }.getOrDefault(false)
+                            main.post {
+                                if (!accepted) { failed(); return@post }
+                                ticket = current.copy(locked = true, registered = true)
+                                save()
+                                busy = false
+                                notice = "기기 등록을 마쳤어요. 입구에서 QR을 읽어 주세요."
+                            }
+                        }.start()
+                    }
+                }
+            }
+        }.start()
+    }
+
     private fun finishLock(pub: ByteArray) {
         busy = false
         val t = ticket?.copy(locked = true) ?: return
@@ -155,21 +201,48 @@ class AppModel(context: Context) {
         return TimeState(true, "열림 · ${dur(t.to - now)} 남음")
     }
 
+    private var gateChallenge: GateChallenge? = null
+    private var gateTtl = Entrust.ENTRY_TTL
+
+    fun readGateChallenge(text: String): Boolean {
+        val gate = ticket?.terms?.gate ?: return false
+        val parts = text.split('~', limit = 4)
+        val ttl = parts.getOrNull(2)?.toIntOrNull()
+        val challenge = if (parts.size == 3 && ttl != null) {
+            GateChallenge.verify(parts[0], gate, parts[1], Entrust.now(), ttl)
+        } else null
+        if (challenge == null || ttl == null) {
+            notice = "담당 입구의 새 QR을 다시 읽어 주세요."
+            return false
+        }
+        closeQr()
+        gateChallenge = challenge
+        gateTtl = ttl
+        notice = "입구 QR을 읽었어요. 바로 지문을 확인해 주세요."
+        return true
+    }
+
     fun openQr(activity: FragmentActivity, placeOK: Boolean) {
         val t = ticket ?: return
         if (!placeOK || !timeState().ok || busy) return
+        val challenge = gateChallenge
+        if (challenge != null && Entrust.now() - challenge.issued > gateTtl) {
+            notice = "입구 QR이 만료됐어요. 새 입구 QR을 읽어 주세요."
+            return
+        }
         notice = ""
         busy = true
         val pending = try {
-            EntrySession.begin(t.terms.ck)
+            EntrySession.begin(t.terms.ck, challengeId = challenge?.id)
         } catch (e: Exception) {
             notice = describe(e); busy = false; return
         }
         DeviceKey.sign(activity, pending.message, "입장 QR 열기", "입장 QR을 열려면 지문을 확인해 주세요") { r ->
             r.fold(
                 onSuccess = { sig ->
-                    session = pending.finish(sig)
                     busy = false
+                    if (ticket?.terms?.ck != t.terms.ck || gateChallenge !== challenge) return@fold
+                    session = pending.finish(sig)
                     tick(placeOK = true, force = true)
                 },
                 onFailure = { e ->
@@ -188,11 +261,17 @@ class AppModel(context: Context) {
         if (bl <= 0) { closeQr(); return } // 30초가 지나면 다시 지문 확인
         if (!timeState().ok) { closeQr("입장 시간이 끝나 QR을 닫았어요."); return }
         if (!placeOK) { closeQr("공연장 반경을 벗어나 QR을 닫았어요."); return }
-        if (force || now - lastQrAt >= Entrust.ENTRY_TTL) {
+        val challenge = gateChallenge
+        if (challenge != null && now - challenge.issued > gateTtl) {
+            closeQr("입구 QR이 만료됐어요. 새 입구 QR을 읽어 주세요.")
+            return
+        }
+        if (force || (challenge == null && now - lastQrAt >= Entrust.ENTRY_TTL)) {
             lastQrAt = now
             runCatching { s.entryQr(t.terms.ck, now) }.getOrNull()?.let { entryText = it }
         }
-        qrLeft = (Entrust.ENTRY_TTL - (now - lastQrAt)).toInt()
+        qrLeft = if (challenge == null) (Entrust.ENTRY_TTL - (now - lastQrAt)).toInt()
+        else (gateTtl - (now - challenge.issued)).coerceIn(0, gateTtl.toLong()).toInt()
         bioLeft = bl.toInt()
     }
 
@@ -203,7 +282,9 @@ class AppModel(context: Context) {
     }
 
     fun reset() {
+        if (busy) return
         closeQr()
+        gateChallenge = null
         DeviceKey.delete()
         ticket = null
         lockText = null

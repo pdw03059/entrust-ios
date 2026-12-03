@@ -16,8 +16,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
+import kr.co.synapseai.entrust.ui.QRView
+import kr.co.synapseai.entrust.ui.BroadcastGateQr
+import kr.co.synapseai.entrust.ui.GateBluetoothPermissionButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,12 +47,37 @@ fun GateScreen(store: AdminStore) {
     // 화면에 들어올 때마다 켜짐(아이폰 onAppear/onDisappear)
     var scanning by remember { mutableStateOf(true) }
 
+    var bluetooth by remember { mutableStateOf(false) }
+    var challengeQr by remember(store.gate, store.pilot, store.ttl) { mutableStateOf<String?>(null) }
+    LaunchedEffect(store.gate, store.pilot, store.ttl) {
+        while (store.pilot) {
+            challengeQr = store.issueChallenge()
+            delay(3000)
+        }
+    }
+
+    BroadcastGateQr(challengeQr, store.pilot && bluetooth)
+
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         ScreenTitle("검표")
         Segmented(listOf("1", "2", "3"), store.gate, { "${it}번 입구" }) { store.updateGate(it) }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(store.pilot, { store.configureEntry(it, store.ttl) })
+            Text("시범 공연 모드 (입구 QR 필수)")
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(store.ttl == 5, { store.configureEntry(store.pilot, if (it) 5 else 10) })
+            Text("유효 시간 5초")
+        }
+        if (store.pilot) {
+            GateBluetoothPermissionButton(advertise = true, active = bluetooth) { bluetooth = it }
+            challengeQr?.let { QRView(it) }
+            Text(if (challengeQr == null) "입구 QR을 표시할 수 없어요." else "관객에게 입구 QR을 먼저 보여 주세요.")
+        }
 
         store.verdict?.let { v ->
             val bg = when (v.kind) { 0 -> Palette.okGreen; 1 -> Palette.badRed; else -> warnYellow }

@@ -235,6 +235,14 @@ internal fun JsonObject.intOrNull(k: String): Int? = (this[k] as? kotlinx.serial
 internal fun JsonObject.longOrNull(k: String): Long? = (this[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
 
 /** 얼굴 · 지문 확인 1번으로 승인한 '세션 열쇠'(30초). 이 열쇠가 10초마다 새 입장 QR에 서명한다. */
+internal fun entryBioInput(ck: String, sx: String, bts: Long, challengeId: String?): String =
+    if (challengeId == null) "ENTRUST-live-bio|v1|$ck|$sx|$bts"
+    else "ENTRUST-live-bio|v2|${B64U.encode(ck.toByteArray(Charsets.UTF_8))}|$sx|$bts|$challengeId"
+
+internal fun entryQrInput(ck: String, ts: Long, n: String, sx: String, bts: Long, challengeId: String?): String =
+    if (challengeId == null) "ENTRUST-live-qr|v1|$ck|$ts|$n|$sx|$bts"
+    else "ENTRUST-live-qr|v2|${B64U.encode(ck.toByteArray(Charsets.UTF_8))}|$ts|$n|$sx|$bts|$challengeId"
+
 class EntrySession private constructor(
     private val key: java.security.KeyPair,
     val sx: String,
@@ -242,24 +250,26 @@ class EntrySession private constructor(
     val ad: ByteArray,
     val cd: ByteArray,
     val bs: ByteArray,
+    private val challengeId: String?,
 ) {
     companion object {
         /** 승인할 메시지(ad ‖ SHA256(cd))를 먼저 만들고, 기기 열쇠 서명(DER)을 받아 세션을 연다. */
-        class Pending internal constructor(val key: java.security.KeyPair, val sx: String, val bts: Long, val ad: ByteArray, val cd: ByteArray) {
+        class Pending internal constructor(val key: java.security.KeyPair, val sx: String, val bts: Long, val ad: ByteArray, val cd: ByteArray, private val challengeId: String?) {
             /** 기기 열쇠(지문)로 서명할 바이트 */
             val message: ByteArray get() = ad + EcP256.sha256(cd)
-            fun finish(bioSigDer: ByteArray) = EntrySession(key, sx, bts, ad, cd, bioSigDer)
+            fun finish(bioSigDer: ByteArray) = EntrySession(key, sx, bts, ad, cd, bioSigDer, challengeId)
         }
 
-        fun begin(ck: String, now: Long = Entrust.now()): Pending {
+        fun begin(ck: String, now: Long = Entrust.now(), challengeId: String? = null): Pending {
+            require(challengeId == null || B64U.decode(challengeId)?.let { it.size == 32 && B64U.encode(it) == challengeId } == true)
             val key = EcP256.generate()
             val sx = B64U.encode(EcP256.raw65(key.public))
-            val chal = EcP256.sha256("ENTRUST-live-bio|v1|$ck|$sx|$now".toByteArray(Charsets.UTF_8))
+            val chal = EcP256.sha256(entryBioInput(ck, sx, now, challengeId).toByteArray(Charsets.UTF_8))
             val cdText = "{\"type\":\"webauthn.get\",\"challenge\":\"${B64U.encode(chal)}\",\"origin\":\"${Entrust.ORIGIN}\",\"crossOrigin\":false}"
             val cd = cdText.toByteArray(Charsets.UTF_8)
             // 사용자 있음(UP) + 지문 · 얼굴 확인함(UV), 기기 밖 복사 표시 없음
             val ad = EcP256.sha256(Entrust.RP.toByteArray(Charsets.UTF_8)) + byteArrayOf(0x05, 0, 0, 0, 0)
-            return Pending(key, sx, now, ad, cd)
+            return Pending(key, sx, now, ad, cd, challengeId)
         }
 
         /** 시험 · 소프트웨어 열쇠용: 한 번에 연다 */
@@ -273,14 +283,15 @@ class EntrySession private constructor(
     fun entryQr(ck: String, now: Long = Entrust.now()): String {
         val nonce = ByteArray(9).also { rng.nextBytes(it) }
         val n = B64U.encode(nonce)
-        val input = "ENTRUST-live-qr|v1|$ck|$now|$n|$sx|$bts"
+        val input = entryQrInput(ck, now, n, sx, bts, challengeId)
         val qs = EcP256.derToRaw(EcP256.signDer(key.private, input.toByteArray(Charsets.UTF_8)))
         val sxRaw = B64U.decode(sx) ?: throw EntrustException("malformed")
         val ckData = ck.toByteArray(Charsets.UTF_8)
         val dt = now - bts
         if (dt < 0 || dt > 255 || ckData.size > 255 || ad.size > 255 || bs.size > 255 || cd.size > 65535) throw EntrustException("malformed")
         val p = java.io.ByteArrayOutputStream()
-        p.write(2)
+        val version = if (challengeId == null) 2 else 3
+        p.write(version)
         p.write(ckData.size); p.write(ckData)
         val ts = now and 0xFFFFFFFFL
         p.write(((ts shr 24) and 0xFF).toInt()); p.write(((ts shr 16) and 0xFF).toInt()); p.write(((ts shr 8) and 0xFF).toInt()); p.write((ts and 0xFF).toInt())
@@ -291,7 +302,8 @@ class EntrySession private constructor(
         p.write((cd.size shr 8) and 0xFF); p.write(cd.size and 0xFF); p.write(cd)
         p.write(bs.size); p.write(bs)
         p.write(qs)
-        return "EQ2." + B45.encode(p.toByteArray())
+        challengeId?.let { p.write(checkNotNull(B64U.decode(it))) }
+        return "EQ$version." + B45.encode(p.toByteArray())
     }
 
     /** 세션(지문 확인)이 아직 유효한가 */

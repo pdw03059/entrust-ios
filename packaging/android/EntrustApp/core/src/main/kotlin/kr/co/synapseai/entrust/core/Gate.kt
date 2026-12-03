@@ -12,9 +12,11 @@ import kotlinx.serialization.json.booleanOrNull
 @Serializable data class EnteredRec(val at: Long)
 
 enum class GateCode(val message: String) {
+    CHALLENGE_REQUIRED("검표기의 입구 QR을 먼저 읽어 주세요"),
+    BAD_CHALLENGE("검표기의 새 입구 QR을 다시 읽어 주세요"),
     MALFORMED("읽을 수 없는 QR이에요"),
     UNKNOWN_TICKET("이 검표기에 등록되지 않은 표예요"),
-    EXPIRED("QR이 10초를 넘었어요(캡처 · 사진은 통하지 않아요)"),
+    EXPIRED("입장 QR이 만료됐어요. 새 QR을 보여 주세요."),
     FUTURE("폰 시계가 너무 빨라요"),
     BIO_STALE("지문 · 얼굴 확인이 30초를 넘었어요 — 관객 폰에서 다시 열어 주세요"),
     BAD_ORIGIN("다른 앱 · 사이트에서 만든 QR이에요"),
@@ -96,12 +98,20 @@ object Gate {
     fun verifyEntry(
         text: String, locks: Map<String, GateLock>, entered: Map<String, EnteredRec>, cancelled: Set<String> = emptySet(),
         gate: String, now: Long = Entrust.now(),
+        ttl: Int = Entrust.ENTRY_TTL, allowLegacy: Boolean = true,
+        consumeChallenge: (gate: String, id: String, now: Long) -> Boolean = { _, _, _ -> false },
     ): GateResult<GatePass> {
         fun fail(c: GateCode) = GateResult.Fail(c)
-        if (!text.startsWith("EQ2.") || text.length > 4000) return fail(GateCode.MALFORMED)
+        if (text.length > 4000 || (ttl != 5 && ttl != Entrust.ENTRY_TTL)) return fail(GateCode.MALFORMED)
+        val version = when {
+            text.startsWith("EQ3.") -> 3
+            text.startsWith("EQ2.") && allowLegacy -> 2
+            text.startsWith("EQ2.") -> return fail(GateCode.CHALLENGE_REQUIRED)
+            else -> return fail(GateCode.MALFORMED)
+        }
         val data = B45.decode(text.substring(4)) ?: return fail(GateCode.MALFORMED)
         val r = ByteReader(data)
-        if (r.u8() != 2) return fail(GateCode.MALFORMED)
+        if (r.u8() != version) return fail(GateCode.MALFORMED)
         val ckLen = r.u8() ?: return fail(GateCode.MALFORMED)
         val ckB = r.take(ckLen) ?: return fail(GateCode.MALFORMED)
         val ts = r.u32() ?: return fail(GateCode.MALFORMED)
@@ -115,13 +125,14 @@ object Gate {
         val bsLen = r.u8() ?: return fail(GateCode.MALFORMED)
         val bsB = r.take(bsLen) ?: return fail(GateCode.MALFORMED)
         val qsB = r.take(64) ?: return fail(GateCode.MALFORMED)
+        val challengeId = if (version == 3) B64U.encode(r.take(32) ?: return fail(GateCode.MALFORMED)) else null
         if (r.i != data.size) return fail(GateCode.MALFORMED)
 
         val ck = String(ckB, Charsets.UTF_8)
         val bts = ts - dt
         val lock = locks[ck] ?: return fail(GateCode.UNKNOWN_TICKET)
         if (ts > now + FUTURE_SKEW) return fail(GateCode.FUTURE)
-        if (now - ts > Entrust.ENTRY_TTL) return fail(GateCode.EXPIRED)
+        if (now - ts > ttl) return fail(GateCode.EXPIRED)
         if (bts > ts + 1 || ts - bts > Entrust.BIO_TTL) return fail(GateCode.BIO_STALE)
 
         // 1) 지문 · 얼굴 확인 승인(웹 WebAuthn · 아이폰 보안 칩 · 안드로이드 키스토어 같은 모양)
@@ -130,7 +141,7 @@ object Gate {
         if (cdObj == null || cdObj.str("type") != "webauthn.get") return fail(GateCode.BAD_BIO)
         val crossOrigin = (cdObj["crossOrigin"] as? JsonPrimitive)?.booleanOrNull
         if (cdObj.str("origin") != lock.org || crossOrigin == true) return fail(GateCode.BAD_ORIGIN)
-        val chal = B64U.encode(EcP256.sha256("ENTRUST-live-bio|v1|$ck|$sx|$bts".toByteArray(Charsets.UTF_8)))
+        val chal = B64U.encode(EcP256.sha256(entryBioInput(ck, sx, bts, challengeId).toByteArray(Charsets.UTF_8)))
         if (cdObj.str("challenge") != chal) return fail(GateCode.BAD_BIO)
         if (adB.size < 37 || !adB.copyOfRange(0, 32).contentEquals(EcP256.sha256(lock.rp.toByteArray(Charsets.UTF_8)))) return fail(GateCode.BAD_ORIGIN)
         val flags = adB[32].toInt() and 0xFF
@@ -140,7 +151,7 @@ object Gate {
 
         // 2) 세션 열쇠 서명(10초마다 새 QR)
         val n = B64U.encode(nB)
-        val input = "ENTRUST-live-qr|v1|$ck|$ts|$n|$sx|$bts"
+        val input = entryQrInput(ck, ts, n, sx, bts, challengeId)
         if (!EcP256.verifyRaw(sxB, qsB, input.toByteArray(Charsets.UTF_8))) return fail(GateCode.BAD_SIG)
 
         if (ck in cancelled) return fail(GateCode.CANCELLED)
@@ -148,6 +159,7 @@ object Gate {
         if (now < lock.terms.from - FUTURE_SKEW) return fail(GateCode.NOT_YET)
         if (now > lock.terms.to) return fail(GateCode.CLOSED)
         if (entered[ck] != null) return fail(GateCode.ALREADY_ENTERED)
+        if (challengeId != null && !consumeChallenge(gate, challengeId, now)) return fail(GateCode.BAD_CHALLENGE)
         return GateResult.Ok(GatePass(lock, synced = flags and 0x10 != 0))
     }
 }

@@ -29,6 +29,8 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSBluetoothAlwaysUsageDescription: 가까운 검표기가 방송하는 입구 QR을 읽습니다.
+        NSCameraUsageDescription: 검표기가 보여 주는 입구 QR을 읽습니다.
         NSFaceIDUsageDescription: 표를 이 아이폰에 잠그고 입장 QR을 열 때 얼굴을 확인합니다.
         NSLocationWhenInUseUsageDescription: 공연장 근처에서만 입장 QR을 열기 위해 위치를 확인합니다. 위치는 폰 밖으로 보내지 않습니다.
         LSApplicationQueriesSchemes: [ticket24, entrustadmin]

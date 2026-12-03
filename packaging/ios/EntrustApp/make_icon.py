@@ -1,5 +1,8 @@
 # 앱 아이콘 3개(1024px PNG)를 만든다 — 외부 라이브러리 없이(맥의 기본 python3). 각 앱 Assets.xcassets/AppIcon.appiconset/icon-1024.png
-import struct, zlib
+import argparse
+from pathlib import Path
+import struct
+import zlib
 S = 1024
 
 def ticket(x, y, bg):
@@ -37,16 +40,37 @@ def admin(x, y):
     if 500 <= y < 640 and abs(x - 422) <= (640 - y) * 0.62: return BG
     return FG
 
-def png(path, fn):
+def png(path, fn, size=1024, alpha=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     rows = bytearray()
-    for y in range(S):
+    for y in range(size):
         rows.append(0)
-        for x in range(S): rows.extend(fn(x, y))
-    def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
-    data = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', S, S, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b'')
-    open(path, 'wb').write(data)
+        for x in range(size):
+            rows.extend(fn(x * S // size, y * S // size))
+            if alpha:
+                rows.append(255)
+
+    def chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+
+    header = struct.pack('>IIBBBBB', size, size, 8, 6 if alpha else 2, 0, 0, 0)
+    data = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b'')
+    path.write_bytes(data)
     print('icon', path, len(data))
 
-png('Sources/Assets.xcassets/AppIcon.appiconset/icon-1024.png', entrust)
-png('Shop/Assets.xcassets/AppIcon.appiconset/icon-1024.png', ticket24)
-png('Admin/Assets.xcassets/AppIcon.appiconset/icon-1024.png', admin)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--store-dir', type=Path)
+    args = parser.parse_args()
+    for name, target, draw in [('entrust', 'Sources', entrust), ('ticket24', 'Shop', ticket24), ('entrust-admin', 'Admin', admin)]:
+        if args.store_dir:
+            png(args.store_dir / f'{name}-apple-1024.png', draw)
+            png(args.store_dir / f'{name}-google-512.png', draw, size=512, alpha=True)
+        else:
+            png(f'{target}/Assets.xcassets/AppIcon.appiconset/icon-1024.png', draw)
+
+
+if __name__ == '__main__':
+    main()

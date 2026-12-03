@@ -63,6 +63,7 @@ final class AppModel: ObservableObject {
 
     /* 1. 예매처 표 받기 */
     func receive(_ text: String) {
+        guard !busy else { return }
         notice = ""
         do {
             let t = try Entrust.openTicket(text)
@@ -103,6 +104,40 @@ final class AppModel: ObservableObject {
                 await MainActor.run {
                     self.notice = msg
                     self.busy = false
+                }
+            }
+        }
+    }
+
+    func registerOnline(_ text: String) {
+        guard !busy, var current = ticket else { return }
+        guard let reg = Registration.parse(text, expectedTicket: current.terms.ck) else {
+            notice = "직원에게 이 표의 기기 등록 QR을 다시 요청해 주세요."
+            return
+        }
+        guard reg.appAttest == true else { notice = "이 공연은 아이폰 기기 등록을 사용할 수 없어요."; return }
+        closeQr()
+        gateChallenge = nil
+        busy = true
+        notice = "이 기기를 등록하고 있어요."
+        current.locked = false
+        current.registered = false
+        ticket = current
+        save()
+        let pending = current
+        Task.detached {
+            let accepted = (try? await reg.submit()) != nil
+            await MainActor.run {
+                self.busy = false
+                if accepted {
+                    var registered = pending
+                    registered.locked = true
+                    registered.registered = true
+                    self.ticket = registered
+                    self.save()
+                    self.notice = "기기 등록을 마쳤어요. 입구에서 QR을 읽어 주세요."
+                } else {
+                    self.notice = "기기 등록을 마치지 못했어요. 연결 상태를 확인한 뒤 직원에게 다시 요청해 주세요."
                 }
             }
         }
@@ -149,20 +184,44 @@ final class AppModel: ObservableObject {
         return (true, "열림 · \(dur(t.to - now)) 남음")
     }
 
+    private var gateChallenge: GateChallenge?
+    private var gateTTL = Entrust.entryTTL
+
+    func readGateChallenge(_ text: String) -> Bool {
+        let parts = text.components(separatedBy: "~")
+        guard let gate = ticket?.terms.gate, parts.count == 3, let ttl = Int(parts[2]),
+              let challenge = GateChallenge.verify(parts[0], gate: gate, publicKey: parts[1], now: Entrust.now(), ttl: ttl) else {
+            notice = "담당 입구의 새 QR을 다시 읽어 주세요."
+            return false
+        }
+        closeQr()
+        gateChallenge = challenge
+        gateTTL = ttl
+        notice = "입구 QR을 읽었어요. 바로 얼굴을 확인해 주세요."
+        return true
+    }
+
     func openQr(placeOK: Bool) {
         guard let t = ticket, placeOK, timeState().ok, !busy else { return }
         if UIScreen.main.isCaptured { notice = "화면 녹화 · 화면 공유 · 미러링 중에는 입장 QR을 열 수 없어요."; return }
         notice = ""
         busy = true
         let ck = t.terms.ck
+        let challengeId = gateChallenge?.id
+        if let gateChallenge, Entrust.now() - gateChallenge.issued > gateTTL {
+            busy = false
+            notice = "입구 QR이 만료됐어요. 새 입구 QR을 읽어 주세요."
+            return
+        }
         Task.detached {
             do {
-                let s = try EntrySession.open(ck: ck) { msg in
+                let s = try EntrySession.open(ck: ck, challengeId: challengeId) { msg in
                     try DeviceKey.sign(msg, reason: "입장 QR을 열려면 얼굴을 확인해 주세요")
                 }
                 await MainActor.run {
-                    self.session = s
                     self.busy = false
+                    guard self.ticket?.terms.ck == ck, self.gateChallenge?.id == challengeId else { return }
+                    self.session = s
                     self.tick(placeOK: true, force: true)
                 }
             } catch {
@@ -183,11 +242,16 @@ final class AppModel: ObservableObject {
         if UIScreen.main.isCaptured { closeQr("화면 녹화 · 화면 공유가 감지돼 QR을 닫았어요."); return }
         if !timeState().ok { closeQr("입장 시간이 끝나 QR을 닫았어요."); return }
         if !placeOK { closeQr("공연장 반경을 벗어나 QR을 닫았어요."); return }
-        if force || now - lastQrAt >= Entrust.entryTTL {
+        if let gateChallenge, now - gateChallenge.issued > gateTTL {
+            closeQr("입구 QR이 만료됐어요. 새 입구 QR을 읽어 주세요.")
+            return
+        }
+        if force || (gateChallenge == nil && now - lastQrAt >= Entrust.entryTTL) {
             lastQrAt = now
             if let text = try? s.entryQr(ck: t.terms.ck, now: now) { entryImage = qrImage(text) }
         }
-        qrLeft = Entrust.entryTTL - (now - lastQrAt)
+        qrLeft = gateChallenge.map { max(0, min(gateTTL, gateTTL - (now - $0.issued))) }
+            ?? (Entrust.entryTTL - (now - lastQrAt))
         bioLeft = bl
     }
 
@@ -198,7 +262,9 @@ final class AppModel: ObservableObject {
     }
 
     func reset() {
+        guard !busy else { return }
         closeQr()
+        gateChallenge = nil
         DeviceKey.delete()
         ticket = nil
         lockQrImage = nil
@@ -280,6 +346,24 @@ struct ReceiveView: View {
     }
 }
 
+private struct OnlineRegistrationView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var scanning = false
+
+    var body: some View {
+        Button(scanning ? "기기 등록 카메라 닫기" : "직원의 기기 등록 QR 읽기") { scanning.toggle() }
+        if scanning && !model.busy {
+            QRScannerView { text in
+                if text.hasPrefix("ER1.") {
+                    scanning = false
+                    model.registerOnline(text)
+                }
+            }
+            .frame(height: 180)
+        }
+    }
+}
+
 struct LockView: View {
     @EnvironmentObject var model: AppModel
     let t: StoredTicket
@@ -289,6 +373,7 @@ struct LockView: View {
             Text("아이폰 보안 칩 안에 이 표의 열쇠를 만들어요. 열쇠는 폰 밖으로 나가지 않고(백업 · iCloud 복사 안 됨), 얼굴 · 지문으로만 쓸 수 있어요.")
                 .font(.subheadline).foregroundColor(.muted)
             TicketCard(t: t.terms)
+            OnlineRegistrationView()
             PrimaryButton(title: model.busy ? "잠그는 중…" : "Face ID로 잠그기", disabled: model.busy) { model.lock() }
         }
     }
@@ -317,13 +402,15 @@ struct RegisterView: View {
 }
 
 struct EntryView: View {
+    @State private var readingGate = false
+    @StateObject private var bluetooth = GateBluetooth()
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var loc: LocationModel
     let t: StoredTicket
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        let place = PlaceCheck.check(t.terms, location: loc.location, status: loc.status)
+        let place = PlaceCheck.check(t.terms, location: loc.location, status: loc.status, previous: loc.previousLocation)
         let time = model.timeState()
         VStack(alignment: .leading, spacing: 12) {
             Text("입장 QR").font(.system(size: 28, weight: .heavy))
@@ -332,7 +419,7 @@ struct EntryView: View {
                     QRView(image: model.entryImage)
                     ProgressView(value: Double(model.qrLeft), total: Double(Entrust.entryTTL)).tint(.accentBlue)
                     HStack {
-                        Text("QR \(model.qrLeft)초마다 바뀜")
+                        Text("QR \(model.qrLeft)초 남음")
                         Spacer()
                         Text("얼굴 확인 \(model.bioLeft)초 남음")
                     }
@@ -341,6 +428,17 @@ struct EntryView: View {
                     Text(title(time.ok, place.isOK)).font(.system(size: 19, weight: .bold))
                     row("입장 시간", time.text, time.ok)
                     row("공연장까지", placeText(place), place.isOK)
+                    OnlineRegistrationView()
+                    Button(bluetooth.active ? "블루투스 찾기 끄기" : "가까운 입구 QR 찾기") {
+                        if bluetooth.active { bluetooth.stop() }
+                        else { bluetooth.start { !model.busy && model.readGateChallenge($0) } }
+                    }
+                    if !bluetooth.notice.isEmpty { Text(bluetooth.notice).font(.subheadline) }
+                    Button(readingGate ? "입구 QR 카메라 닫기" : "입구 QR 읽기") { readingGate.toggle() }
+                    if readingGate {
+                        QRScannerView { if model.readGateChallenge($0) { readingGate = false } }
+                            .frame(height: 180)
+                    }
                     PrimaryButton(title: model.busy ? "확인 중…" : "Face ID로 열기", disabled: !(time.ok && place.isOK) || model.busy) {
                         model.openQr(placeOK: place.isOK)
                     }
@@ -356,9 +454,9 @@ struct EntryView: View {
                 .font(.footnote).foregroundColor(.muted)
         }
         .onAppear { loc.start() }
-        .onDisappear { loc.stop() }
+        .onDisappear { loc.stop(); bluetooth.stop() }
         .onReceive(timer) { _ in
-            let ok = PlaceCheck.check(t.terms, location: loc.location, status: loc.status).isOK
+            let ok = PlaceCheck.check(t.terms, location: loc.location, status: loc.status, previous: loc.previousLocation).isOK
             model.tick(placeOK: ok)
         }
     }
@@ -383,6 +481,7 @@ struct EntryView: View {
         case .ok(let d): return "\(meters(d)) · 반경 안"
         case .far(let d): return "\(meters(d)) · 반경 \(meters(Int(t.terms.r))) 밖"
         case .inaccurate(let a): return "위치가 흐려요(오차 \(meters(a)))"
+        case .jump: return "위치가 너무 빠르게 바뀌었어요"
         case .simulated: return "꾸민 위치예요(거절)"
         case .denied: return "위치 권한 꺼짐 · 설정 › ENTRUST"
         case .waiting: return "위치 확인 중…"

@@ -42,6 +42,23 @@ final class AdminStore: ObservableObject {
     @Published var cancelled: [String] = []
     @Published var log: [LogLine] = []
     @Published var gate = "1"
+    @Published var pilot = false
+    @Published var shortTTL = false
+    private var challenges: GateChallenges?
+    var entryTTL: Int { shortTTL ? 5 : Entrust.entryTTL }
+    var entryPolicy: String { "\(gate)/\(pilot)/\(entryTTL)" }
+
+    func resetChallenges() { challenges = nil }
+
+    func issueChallenge() -> String? {
+        guard pilot else { return nil }
+        do {
+            let issuer = try challenges ?? GateChallenges(gate: gate, ttl: entryTTL)
+            challenges = issuer
+            return try "\(issuer.issue())~\(issuer.publicKey)~\(entryTTL)"
+        } catch { return nil }
+    }
+
     @Published var verdict: Verdict?
     @Published var tab = 0
     private let key = "entrustadmin.store.v1"
@@ -49,16 +66,18 @@ final class AdminStore: ObservableObject {
     private struct Saved: Codable {
         var events: [ShowEvent]; var shops: [String: ShopReg]; var locks: [String: GateLock]
         var entered: [String: EnteredRec]; var cancelled: [String]; var log: [LogLine]; var gate: String
+        var pilot: Bool?; var shortTTL: Bool?
     }
 
     init() {
         if let d = UserDefaults.standard.data(forKey: key), let s = try? JSONDecoder().decode(Saved.self, from: d) {
             events = s.events; shops = s.shops; locks = s.locks; entered = s.entered; cancelled = s.cancelled; log = s.log; gate = s.gate
+            pilot = s.pilot ?? false; shortTTL = s.shortTTL ?? false
         }
     }
 
     func save() {
-        let s = Saved(events: events, shops: shops, locks: locks, entered: entered, cancelled: cancelled, log: Array(log.suffix(200)), gate: gate)
+        let s = Saved(events: events, shops: shops, locks: locks, entered: entered, cancelled: cancelled, log: Array(log.suffix(200)), gate: gate, pilot: pilot, shortTTL: shortTTL)
         if let d = try? JSONEncoder().encode(s) { UserDefaults.standard.set(d, forKey: key) }
     }
 
@@ -113,8 +132,11 @@ final class AdminStore: ObservableObject {
             case .failure(let c):
                 show(1, "취소 알림 거절", c.message)
             }
-        } else if text.hasPrefix("EQ2.") {
-            switch Gate.verifyEntry(text, locks: locks, entered: entered, cancelled: Set(cancelled), gate: gate, now: now) {
+        } else if text.hasPrefix("EQ2.") || text.hasPrefix("EQ3.") {
+            switch Gate.verifyEntry(text, locks: locks, entered: entered, cancelled: Set(cancelled), gate: gate, now: now,
+                                    ttl: entryTTL, allowLegacy: !pilot, consumeChallenge: { entrance, id, at in
+                                        self.challenges?.consume(gate: entrance, id: id, now: at) == true
+                                    }) {
             case .success(let p):
                 entered[p.lock.terms.ck] = EnteredRec(at: now)
                 show(0, "통과", "\(p.lock.terms.qty)명 · 좌석 \(p.lock.terms.seat)\(p.synced ? " · iCloud 동기화 열쇠" : "")")
@@ -348,6 +370,7 @@ struct EventEditor: View {
 struct GateView: View {
     @EnvironmentObject var store: AdminStore
     @State private var scanning = true
+    @State private var challengeText: String?
 
     var body: some View {
         ScrollView {
@@ -356,7 +379,12 @@ struct GateView: View {
                     ForEach(["1", "2", "3"], id: \.self) { Text("\($0)번 입구").tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: store.gate) { _ in store.save() }
+                Toggle("시범 공연 모드 (입구 QR 필수)", isOn: $store.pilot)
+                Toggle("유효 시간 5초", isOn: $store.shortTTL)
+                if store.pilot {
+                    if let challengeText { QRView(image: qrImage(challengeText)) }
+                    Text(challengeText == nil ? "입구 QR을 표시할 수 없어요." : "관객에게 입구 QR을 먼저 보여 주세요.")
+                }
 
                 if let v = store.verdict {
                     VStack(spacing: 6) {
@@ -398,6 +426,16 @@ struct GateView: View {
             .padding(16)
         }
         .navigationTitle("검표")
+        .task(id: store.entryPolicy) {
+            store.save()
+            store.resetChallenges()
+            challengeText = nil
+            while store.pilot && !Task.isCancelled {
+                challengeText = store.issueChallenge()
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) }
+                catch { break }
+            }
+        }
         .onDisappear { scanning = false }
         .onAppear { scanning = true }
     }

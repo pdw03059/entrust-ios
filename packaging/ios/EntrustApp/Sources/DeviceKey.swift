@@ -7,12 +7,13 @@ import Security
 import LocalAuthentication
 
 enum DeviceKeyError: LocalizedError {
-    case noSecureEnclave, noBiometry, accessControl, missing
+    case noSecureEnclave, noBiometry, accessControl, missing, modifiedSystem
     var errorDescription: String? {
         switch self {
         case .noSecureEnclave: return "이 기기에는 보안 칩(Secure Enclave)이 없어요."
         case .noBiometry: return "Face ID(또는 Touch ID)를 켜 주세요. 설정 › Face ID 및 암호."
         case .accessControl: return "보안 설정을 만들 수 없어요."
+        case .modifiedSystem: return "이 기기에서 시스템 변경 흔적을 발견했어요."
         case .missing: return "잠금 열쇠가 없어요. 표를 다시 받아 주세요."
         }
     }
@@ -21,10 +22,18 @@ enum DeviceKeyError: LocalizedError {
 struct DeviceKey {
     private static let store = "entrust.deviceKey.v1"
 
+    private static func checkIntegrity() throws {
+        #if !targetEnvironment(simulator)
+        let paths = ["/Applications/Cydia.app", "/Library/MobileSubstrate/MobileSubstrate.dylib", "/var/jb", "/usr/sbin/sshd"]
+        if paths.contains(where: { FileManager.default.fileExists(atPath: $0) }) { throw DeviceKeyError.modifiedSystem }
+        #endif
+    }
+
     static var exists: Bool { UserDefaults.standard.data(forKey: store) != nil }
 
     /// 새 열쇠 만들기(같은 폰의 이전 표 열쇠는 지움). 돌려주는 값 = 공개 열쇠(65바이트)
     static func create() throws -> Data {
+        try checkIntegrity()
         guard SecureEnclave.isAvailable else { throw DeviceKeyError.noSecureEnclave }
         var laErr: NSError?
         guard LAContext().canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &laErr) else { throw DeviceKeyError.noBiometry }
@@ -44,6 +53,7 @@ struct DeviceKey {
 
     /// 얼굴 확인 1번 → 서명(DER). 생체 정보가 바뀌었으면 여기서 실패한다.
     static func sign(_ message: Data, reason: String) throws -> Data {
+        try checkIntegrity()
         guard let blob = UserDefaults.standard.data(forKey: store) else { throw DeviceKeyError.missing }
         let ctx = LAContext()
         ctx.localizedReason = reason

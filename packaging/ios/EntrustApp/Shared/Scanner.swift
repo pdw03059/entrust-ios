@@ -43,7 +43,7 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         }
     }
 
-    private func denied() { note.text = "카메라 권한이 꺼져 있어요.\n설정 › ENTRUST 관리자 › 카메라를 켜 주세요." }
+    private func denied() { note.text = "카메라 권한이 꺼져 있어요.\n설정에서 이 앱의 카메라 권한을 켜 주세요." }
 
     private func setup() {
         guard preview == nil,

@@ -7,10 +7,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
+import android.location.GnssStatus
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Looper
+import android.os.Handler
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -23,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import kr.co.synapseai.entrust.core.Fix
+import kr.co.synapseai.entrust.core.PlaceCheck
 
 class LocationState {
     var fix by mutableStateOf<Fix?>(null)
@@ -36,7 +40,7 @@ class LocationState {
 
 fun Location.toFix(): Fix {
     val mock = if (Build.VERSION.SDK_INT >= 31) isMock else @Suppress("DEPRECATION") isFromMockProvider
-    return Fix(latitude, longitude, if (hasAccuracy()) accuracy.toDouble() else -1.0, time, mock)
+    return Fix(latitude, longitude, if (hasAccuracy()) accuracy.toDouble() else -1.0, time, mock, if (hasSpeed()) speed.toDouble() else null)
 }
 
 /** 화면에 있는 동안 위치를 받는다(처음이면 권한을 묻는다). active=false 면 멈춘다. */
@@ -56,21 +60,49 @@ fun rememberLocation(active: Boolean = true): LocationState {
     }
     DisposableEffect(active, st.permitted) {
         val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val listener = LocationListener { l ->
-            val f = l.toFix()
-            val cur = st.fix
-            // 더 정확하거나 더 새 위치만 받음(망 위치가 GPS 위치를 덮지 않게)
-            if (cur == null || f.timeMs - cur.timeMs > 10_000 || f.accuracy in 0.0..cur.accuracy.coerceAtLeast(0.0) || cur.accuracy < 0) st.fix = f
+        var gps: Fix? = null
+        var previousGps: Fix? = null
+        var network: Fix? = null
+        var satellites: Int? = null
+        var satelliteAt = 0L
+        fun update() {
+            val current = gps ?: run { st.fix = network; return }
+            val used = satellites?.takeIf { SystemClock.elapsedRealtime() - satelliteAt <= 5000 }
+            st.fix = current.copy(locationIssue = PlaceCheck.crossCheck(current, previousGps, network, used))
+        }
+        val gnss = object : GnssStatus.Callback() {
+            override fun onSatelliteStatusChanged(status: GnssStatus) {
+                satellites = (0 until status.satelliteCount).count { status.usedInFix(it) }.takeIf { it > 0 }
+                satelliteAt = SystemClock.elapsedRealtime()
+                update()
+            }
+        }
+        val listener = LocationListener { location ->
+            val fix = location.toFix()
+            if (location.provider == LocationManager.GPS_PROVIDER || fix.mock) {
+                if (gps == null || fix.timeMs > checkNotNull(gps).timeMs) {
+                    if (!fix.mock) previousGps = gps?.takeUnless { it.mock }
+                    gps = fix
+                }
+            } else if (network == null || fix.timeMs > checkNotNull(network).timeMs) {
+                network = fix
+            }
+            update()
         }
         if (active && st.permitted) {
             val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
             st.providerOff = providers.isEmpty()
+            if (LocationManager.GPS_PROVIDER in providers) runCatching { lm.registerGnssStatusCallback(gnss, Handler(Looper.getMainLooper())) }
             providers.forEach { p ->
                 runCatching { lm.getLastKnownLocation(p)?.let { listener.onLocationChanged(it) } }
                 runCatching { lm.requestLocationUpdates(p, 1000L, 3f, listener, Looper.getMainLooper()) }
             }
         }
-        onDispose { runCatching { lm.removeUpdates(listener) } }
+        onDispose {
+            runCatching { lm.removeUpdates(listener) }
+            runCatching { lm.unregisterGnssStatusCallback(gnss) }
+            st.fix = null
+        }
     }
     return st
 }

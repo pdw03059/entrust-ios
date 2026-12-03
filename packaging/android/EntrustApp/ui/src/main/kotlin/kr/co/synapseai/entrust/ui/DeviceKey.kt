@@ -16,6 +16,7 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import kr.co.synapseai.entrust.core.EcP256
+import kr.co.synapseai.entrust.core.B64U
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
@@ -40,7 +41,9 @@ object DeviceKey {
     }
 
     /** 새 열쇠 만들기(같은 폰의 이전 표 열쇠는 지움). 돌려주는 값 = 공개 열쇠(65바이트) */
-    fun create(context: Context): ByteArray {
+    fun create(context: Context, attestationChallenge: ByteArray? = null): ByteArray {
+        require(attestationChallenge == null || attestationChallenge.size == 32)
+        integrityProblem()?.let { throw DeviceKeyException(it) }
         biometricProblem(context)?.let { throw DeviceKeyException(it) }
         delete()
         fun spec(strongBox: Boolean): KeyGenParameterSpec {
@@ -52,6 +55,7 @@ object DeviceKey {
                 .setUnlockedDeviceRequired(true)
             if (Build.VERSION.SDK_INT >= 30) b.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
             else @Suppress("DEPRECATION") b.setUserAuthenticationValidityDurationSeconds(-1)
+            if (attestationChallenge != null) b.setAttestationChallenge(attestationChallenge)
             if (strongBox) b.setIsStrongBoxBacked(true)
             return b.build()
         }
@@ -66,6 +70,17 @@ object DeviceKey {
         return EcP256.raw65(pub)
     }
 
+    fun attestationChain(): List<String> {
+        val certificates = ks().getCertificateChain(ALIAS) ?: throw DeviceKeyException("기기 증명서를 읽을 수 없어요.")
+        if (certificates.size < 2) throw DeviceKeyException("이 기기에서 하드웨어 증명서를 받을 수 없어요.")
+        return certificates.map { B64U.encode(it.encoded) }
+    }
+
+    fun integrityProblem(): String? {
+        val rootPaths = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/debug_ramdisk/su", "/sbin/.magisk")
+        return if (rootPaths.any { java.io.File(it).exists() }) "이 기기에서 시스템 변경 흔적을 발견했어요." else null
+    }
+
     fun publicKey(): ByteArray {
         val cert = ks().getCertificate(ALIAS) ?: throw DeviceKeyException("잠금 열쇠가 없어요. 표를 다시 받아 주세요.")
         return EcP256.raw65(cert.publicKey)
@@ -73,6 +88,7 @@ object DeviceKey {
 
     /** 지문 확인 1번 → 서명(DER). 지문이 바뀌었으면 실패한다. 결과는 화면 스레드에서 돌려준다. */
     fun sign(activity: FragmentActivity, message: ByteArray, title: String, subtitle: String, done: (Result<ByteArray>) -> Unit) {
+        integrityProblem()?.let { done(Result.failure(DeviceKeyException(it))); return }
         val sig = try {
             val key = ks().getKey(ALIAS, null) as? PrivateKey ?: throw DeviceKeyException("잠금 열쇠가 없어요. 표를 다시 받아 주세요.")
             Signature.getInstance("SHA256withECDSA").apply { initSign(key) }

@@ -10,6 +10,9 @@ import androidx.compose.runtime.setValue
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kr.co.synapseai.entrust.core.B45
+import kr.co.synapseai.entrust.core.B64U
+import kr.co.synapseai.entrust.core.EcP256
+import kr.co.synapseai.entrust.core.GateChallenges
 import kr.co.synapseai.entrust.core.EnteredRec
 import kr.co.synapseai.entrust.core.Entrust
 import kr.co.synapseai.entrust.core.Gate
@@ -36,6 +39,8 @@ internal data class Saved(
     val cancelled: List<String> = emptyList(),
     val log: List<LogLine> = emptyList(),
     val gate: String = "1",
+    val pilot: Boolean = false,
+    val ttl: Int = Entrust.ENTRY_TTL,
 )
 
 internal val adminJson = Json { ignoreUnknownKeys = true }
@@ -50,6 +55,28 @@ class AdminStore private constructor(context: Context) {
     var cancelled by mutableStateOf<List<String>>(emptyList()); private set
     var log by mutableStateOf<List<LogLine>>(emptyList()); private set
     var gate by mutableStateOf("1"); private set
+    var pilot by mutableStateOf(false); private set
+    var ttl by mutableIntStateOf(Entrust.ENTRY_TTL); private set
+    private var challenges: GateChallenges? = null
+    private var gateSigner: EcP256.SoftSigner? = null
+
+    fun configureEntry(pilot: Boolean, ttl: Int) {
+        this.pilot = pilot
+        this.ttl = ttl
+        challenges = null
+        gateSigner = null
+        save()
+    }
+
+    fun issueChallenge(): String? {
+        if (!pilot) return null
+        return runCatching {
+            val signer = gateSigner ?: EcP256.SoftSigner(EcP256.generate()).also { gateSigner = it }
+            val issuer = challenges ?: GateChallenges(gate, signer, ttl).also { challenges = it }
+            "${issuer.issue()}~${B64U.encode(signer.publicRaw65)}~$ttl"
+        }.getOrNull()
+    }
+
     var verdict by mutableStateOf<Verdict?>(null)
     var tab by mutableIntStateOf(0)
 
@@ -61,11 +88,12 @@ class AdminStore private constructor(context: Context) {
         if (saved != null) {
             events = saved.events; shops = saved.shops; locks = saved.locks; entered = saved.entered
             cancelled = saved.cancelled; log = saved.log; gate = saved.gate
+            pilot = saved.pilot; ttl = if (saved.ttl == 5) 5 else Entrust.ENTRY_TTL
         }
     }
 
     fun save() {
-        val s = Saved(events, shops, locks, entered, cancelled, log.takeLast(200), gate)
+        val s = Saved(events, shops, locks, entered, cancelled, log.takeLast(200), gate, pilot, ttl)
         runCatching { prefs.put(KEY, adminJson.encodeToString(Saved.serializer(), s)) }
     }
 
@@ -82,6 +110,7 @@ class AdminStore private constructor(context: Context) {
 
     fun updateGate(g: String) {
         gate = g
+        challenges = null
         save()
     }
 
@@ -132,8 +161,9 @@ class AdminStore private constructor(context: Context) {
                 }
                 is GateResult.Fail -> show(1, "취소 알림 거절", r.code.message)
             }
-        } else if (text.startsWith("EQ2.")) {
-            when (val r = Gate.verifyEntry(text, locks, entered, cancelled.toSet(), gate, now)) {
+        } else if (text.startsWith("EQ2.") || text.startsWith("EQ3.")) {
+            when (val r = Gate.verifyEntry(text, locks, entered, cancelled.toSet(), gate, now, ttl, allowLegacy = !pilot,
+                consumeChallenge = { entrance, id, at -> challenges?.consume(entrance, id, at) == true })) {
                 is GateResult.Ok -> {
                     val p = r.value
                     entered = entered + (p.lock.terms.ck to EnteredRec(now))

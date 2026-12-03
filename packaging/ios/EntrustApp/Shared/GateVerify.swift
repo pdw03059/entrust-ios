@@ -22,14 +22,17 @@ struct EnteredRec: Codable, Equatable {
 }
 
 enum GateCode: String, Error {
+    case challengeRequired, badChallenge
     case malformed, unknownTicket, expired, future, bioStale, badOrigin, noUV, badBio, badSig
     case alreadyEntered, wrongGate, notYet, closed, unknownShop, badShopSig, lockedElsewhere, cancelled
 
     var message: String {
         switch self {
+        case .challengeRequired: return "검표기의 입구 QR을 먼저 읽어 주세요"
+        case .badChallenge: return "검표기의 새 입구 QR을 다시 읽어 주세요"
         case .malformed: return "읽을 수 없는 QR이에요"
         case .unknownTicket: return "이 검표기에 등록되지 않은 표예요"
-        case .expired: return "QR이 10초를 넘었어요(캡처 · 사진은 통하지 않아요)"
+        case .expired: return "입장 QR이 만료됐어요. 새 QR을 보여 주세요."
         case .future: return "폰 시계가 너무 빨라요"
         case .bioStale: return "얼굴 확인이 30초를 넘었어요 — 관객 폰에서 다시 열어 주세요"
         case .badOrigin: return "다른 앱 · 사이트에서 만든 QR이에요"
@@ -110,21 +113,33 @@ enum Gate {
         return .success(ck)
     }
 
-    static func verifyEntry(_ text: String, locks: [String: GateLock], entered: [String: EnteredRec], cancelled: Set<String> = [], gate: String, now: Int) -> Result<GatePass, GateCode> {
-        guard text.hasPrefix("EQ2."), text.count <= 4000, let data = B45.decode(String(text.dropFirst(4))) else { return .failure(.malformed) }
+    static func verifyEntry(_ text: String, locks: [String: GateLock], entered: [String: EnteredRec], cancelled: Set<String> = [], gate: String, now: Int, ttl: Int = Entrust.entryTTL, allowLegacy: Bool = true,
+                            consumeChallenge: (String, String, Int) -> Bool = { _, _, _ in false }) -> Result<GatePass, GateCode> {
+        let version = text.hasPrefix("EQ3.") ? 3 : 2
+        if !allowLegacy && text.hasPrefix("EQ2.") { return .failure(.challengeRequired) }
+        guard (version == 3 || text.hasPrefix("EQ2.")), text.utf8.count <= 4000,
+              ttl == 5 || ttl == Entrust.entryTTL,
+              let data = B45.decode(String(text.dropFirst(4))) else { return .failure(.malformed) }
         var r = ByteReader(b: [UInt8](data))
-        guard r.u8() == 2,
+        guard r.u8() == version,
               let ckLen = r.u8(), let ckB = r.take(ckLen), let ts = r.u32(), let dt = r.u8(),
               let nB = r.take(9), let sxB = r.take(65),
               let adLen = r.u8(), let adB = r.take(adLen),
               let cdLen = r.u16(), let cdB = r.take(cdLen),
-              let bsLen = r.u8(), let bsB = r.take(bsLen), let qsB = r.take(64),
-              r.i == r.b.count else { return .failure(.malformed) }
+              let bsLen = r.u8(), let bsB = r.take(bsLen), let qsB = r.take(64) else { return .failure(.malformed) }
+        let challengeId: String?
+        if version == 3 {
+            guard let bytes = r.take(32) else { return .failure(.malformed) }
+            challengeId = B64U.encode(Data(bytes))
+        } else {
+            challengeId = nil
+        }
+        guard r.i == r.b.count else { return .failure(.malformed) }
         let ck = String(decoding: ckB, as: UTF8.self)
         let bts = ts - dt
         guard let lock = locks[ck] else { return .failure(.unknownTicket) }
         if ts > now + futureSkew { return .failure(.future) }
-        if now - ts > Entrust.entryTTL { return .failure(.expired) }
+        if now - ts > ttl { return .failure(.expired) }
         if bts > ts + 1 || ts - bts > Entrust.bioTTL { return .failure(.bioStale) }
 
         // 1) 얼굴 확인 승인(웹 WebAuthn · 앱 보안 칩 같은 모양)
@@ -133,7 +148,7 @@ enum Gate {
         guard let cdObj = try? JSONSerialization.jsonObject(with: cd) as? [String: Any],
               (cdObj["type"] as? String) == "webauthn.get" else { return .failure(.badBio) }
         guard (cdObj["origin"] as? String) == lock.org, (cdObj["crossOrigin"] as? Bool) != true else { return .failure(.badOrigin) }
-        let chal = B64U.encode(Data(SHA256.hash(data: Data("ENTRUST-live-bio|v1|\(ck)|\(sx)|\(bts)".utf8))))
+        let chal = B64U.encode(Data(SHA256.hash(data: Data(entryBioInput(ck: ck, sx: sx, bts: bts, challengeId: challengeId).utf8))))
         guard (cdObj["challenge"] as? String) == chal else { return .failure(.badBio) }
         guard ad.count >= 37, ad.prefix(32) == Data(SHA256.hash(data: Data(lock.rp.utf8))) else { return .failure(.badOrigin) }
         let flags = adB[32]
@@ -145,7 +160,7 @@ enum Gate {
 
         // 2) 세션 열쇠 서명(10초마다 새 QR)
         let n = B64U.encode(Data(nB))
-        let input = "ENTRUST-live-qr|v1|\(ck)|\(ts)|\(n)|\(sx)|\(bts)"
+        let input = entryQrInput(ck: ck, ts: ts, n: n, sx: sx, bts: bts, challengeId: challengeId)
         guard let sessKey = try? P256.Signing.PublicKey(x963Representation: Data(sxB)),
               let qSig = try? P256.Signing.ECDSASignature(rawRepresentation: Data(qsB)),
               sessKey.isValidSignature(qSig, for: Data(input.utf8)) else { return .failure(.badSig) }
@@ -155,6 +170,7 @@ enum Gate {
         if now < lock.terms.from - futureSkew { return .failure(.notYet) }
         if now > lock.terms.to { return .failure(.closed) }
         if entered[ck] != nil { return .failure(.alreadyEntered) }
+        if let challengeId, !consumeChallenge(gate, challengeId, now) { return .failure(.badChallenge) }
         return .success(GatePass(lock: lock, synced: flags & 0x10 != 0))
     }
 }
